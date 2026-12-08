@@ -1,0 +1,25 @@
+# Explicit load-test / benchmark overlay: trusts per-VU X-Forwarded-For IPs, raises IP cap,
+# and publishes loopback-only upstream ports so `scripts/bench_gateway.py` can measure direct vs gateway delta.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.load.yml up -d --wait
+services:
+  gateway:
+    environment:
+      - TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16,127.0.0.1/8
+      - FORWARDED_ALLOW_IPS=172.16.0.0/12,192.168.0.0/16,127.0.0.1
+      - IP_RATE_LIMIT_CAPACITY=5000
+      - AUTH_RATE_LIMIT_CAPACITY=1000
+      - PREMIUM_RATE_LIMIT_CAPACITY=5000
+
+  user-service:
+    ports:
+      - "127.0.0.1:5051:5051"
+    networks:
+      - internal
+      - public
+
+  order-service:
+    ports:
+      - "127.0.0.1:5053:5053"
+    networks:
+      - internal
+      - public

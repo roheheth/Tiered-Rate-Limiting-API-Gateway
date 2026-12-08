@@ -1,0 +1,393 @@
+services:
+
+  gateway:
+    image: ${IMAGE_REGISTRY:-local}/custom-api-gateway-gateway:${IMAGE_TAG:-1.0.0}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        SERVICE: gateway
+        EXTRA_NAME: gateway
+        PORT: "5050"
+        OCI_REVISION: ${GIT_SHA:-dev}
+        OCI_VERSION: ${IMAGE_TAG:-1.0.0}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+      - /app/logs:uid=10001,gid=10001,mode=0755
+    ports:
+      - "${PORT:-5050}:5050"
+    depends_on:
+      redis:
+        condition: service_healthy
+      user-service:
+        condition: service_healthy
+      product-service:
+        condition: service_healthy
+      order-service:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; p = os.environ.get('PORT', '5050'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health/ready', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    environment:
+      - APP_ENV=${APP_ENV:-prod}
+      - PORT=5050
+      - UVICORN_WORKERS=${UVICORN_WORKERS:-1}
+      - UVICORN_GRACEFUL_SHUTDOWN=${UVICORN_GRACEFUL_SHUTDOWN:-15}
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
+      - JWT_SECRET_MIN_LENGTH=${JWT_SECRET_MIN_LENGTH:-32}
+      - JWT_ISSUER=${JWT_ISSUER:-custom-api-gateway}
+      - JWT_AUDIENCE=${JWT_AUDIENCE:-api-gateway-clients}
+      - JWT_CLOCK_LEEWAY_SECONDS=${JWT_CLOCK_LEEWAY_SECONDS:-5}
+      - INTERNAL_AUTH_SECRET=${INTERNAL_AUTH_SECRET:?INTERNAL_AUTH_SECRET must be set}
+      - INTERNAL_AUTH_SECRET_MIN_LENGTH=${INTERNAL_AUTH_SECRET_MIN_LENGTH:-32}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      - REDIS_SOCKET_TIMEOUT_SEC=${REDIS_SOCKET_TIMEOUT_SEC:-0.5}
+      - REDIS_CONNECT_TIMEOUT_SEC=${REDIS_CONNECT_TIMEOUT_SEC:-0.5}
+      - RATE_LIMIT_WINDOW_SEC=${RATE_LIMIT_WINDOW_SEC:-60}
+      - IP_RATE_LIMIT_CAPACITY=${IP_RATE_LIMIT_CAPACITY:-50}
+      - AUTH_RATE_LIMIT_CAPACITY=${AUTH_RATE_LIMIT_CAPACITY:-10}
+      - AUTH_RATE_LIMIT_WINDOW_SEC=${AUTH_RATE_LIMIT_WINDOW_SEC:-60}
+      - AUTH_LOGIN_USER_LIMIT_CAPACITY=${AUTH_LOGIN_USER_LIMIT_CAPACITY:-5}
+      - FREE_RATE_LIMIT_CAPACITY=${FREE_RATE_LIMIT_CAPACITY:-5}
+      - PREMIUM_RATE_LIMIT_CAPACITY=${PREMIUM_RATE_LIMIT_CAPACITY:-20}
+      - ADMIN_RATE_LIMIT_CAPACITY=${ADMIN_RATE_LIMIT_CAPACITY:-60}
+      - RATE_LIMIT_TTL_MARGIN_MS=${RATE_LIMIT_TTL_MARGIN_MS:-5000}
+      - RATE_LIMIT_FAIL_MODE=${RATE_LIMIT_FAIL_MODE:-open}
+      - RATE_LIMIT_FAIL_MODE_GENERAL=${RATE_LIMIT_FAIL_MODE_GENERAL:-open}
+      - RATE_LIMIT_FAIL_MODE_AUTH=${RATE_LIMIT_FAIL_MODE_AUTH:-closed}
+      - REVOCATION_FAIL_MODE=${REVOCATION_FAIL_MODE:-closed}
+      - REDIS_CB_FAILURE_THRESHOLD=${REDIS_CB_FAILURE_THRESHOLD:-3}
+      - REDIS_CB_FAILURE_WINDOW_SEC=${REDIS_CB_FAILURE_WINDOW_SEC:-30}
+      - REDIS_CB_COOLDOWN_SEC=${REDIS_CB_COOLDOWN_SEC:-15}
+      - RATE_LIMIT_LOG_INTERVAL_SEC=${RATE_LIMIT_LOG_INTERVAL_SEC:-5}
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      - TRUSTED_PROXY_HOPS=${TRUSTED_PROXY_HOPS:-0}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}
+      - CORS_ALLOW_CREDENTIALS=${CORS_ALLOW_CREDENTIALS:-false}
+      - CORS_ALLOWED_METHODS=${CORS_ALLOWED_METHODS:-GET,POST,PUT,PATCH,DELETE,OPTIONS}
+      - CORS_ALLOWED_HEADERS=${CORS_ALLOWED_HEADERS:-Authorization,Content-Type,X-Request-ID}
+      - CORS_MAX_AGE=${CORS_MAX_AGE:-600}
+      - HSTS_ENABLED=${HSTS_ENABLED:-false}
+      - HSTS_MAX_AGE=${HSTS_MAX_AGE:-31536000}
+      - DOCS_ENABLED=${DOCS_ENABLED:-false}
+      - LOG_MAX_FIELD_LEN=${LOG_MAX_FIELD_LEN:-256}
+      - H11_MAX_INCOMPLETE_EVENT_SIZE=${H11_MAX_INCOMPLETE_EVENT_SIZE:-16384}
+      - MAX_PATH_LENGTH=${MAX_PATH_LENGTH:-2048}
+      - MAX_HEADER_COUNT=${MAX_HEADER_COUNT:-100}
+      - MAX_HEADER_BYTES=${MAX_HEADER_BYTES:-16384}
+      - MAX_REQUEST_BODY_BYTES=${MAX_REQUEST_BODY_BYTES:-1048576}
+      - MAX_RESPONSE_BODY_BYTES=${MAX_RESPONSE_BODY_BYTES:-0}
+      - HTTPX_MAX_CONNECTIONS=${HTTPX_MAX_CONNECTIONS:-200}
+      - HTTPX_MAX_KEEPALIVE_CONNECTIONS=${HTTPX_MAX_KEEPALIVE_CONNECTIONS:-50}
+      - HTTPX_KEEPALIVE_EXPIRY_SEC=${HTTPX_KEEPALIVE_EXPIRY_SEC:-30.0}
+      - UPSTREAM_CONNECT_TIMEOUT_SEC=${UPSTREAM_CONNECT_TIMEOUT_SEC:-3.0}
+      - UPSTREAM_READ_TIMEOUT_SEC=${UPSTREAM_READ_TIMEOUT_SEC:-10.0}
+      - UPSTREAM_WRITE_TIMEOUT_SEC=${UPSTREAM_WRITE_TIMEOUT_SEC:-10.0}
+      - UPSTREAM_POOL_TIMEOUT_SEC=${UPSTREAM_POOL_TIMEOUT_SEC:-2.0}
+      - UPSTREAM_TOTAL_DEADLINE_SEC=${UPSTREAM_TOTAL_DEADLINE_SEC:-15.0}
+      - UPSTREAM_RETRY_MAX_ATTEMPTS=${UPSTREAM_RETRY_MAX_ATTEMPTS:-2}
+      - UPSTREAM_RETRY_BACKOFF_BASE_SEC=${UPSTREAM_RETRY_BACKOFF_BASE_SEC:-0.1}
+      - UPSTREAM_RETRY_BACKOFF_MAX_SEC=${UPSTREAM_RETRY_BACKOFF_MAX_SEC:-1.0}
+      - UPSTREAM_RETRY_BUDGET_RATIO=${UPSTREAM_RETRY_BUDGET_RATIO:-0.2}
+      - UPSTREAM_RETRY_BUDGET_BURST=${UPSTREAM_RETRY_BUDGET_BURST:-3.0}
+      - UPSTREAM_MAX_CONCURRENCY=${UPSTREAM_MAX_CONCURRENCY:-50}
+      - UPSTREAM_QUEUE_TIMEOUT_SEC=${UPSTREAM_QUEUE_TIMEOUT_SEC:-0.5}
+      - UPSTREAM_CB_FAILURE_THRESHOLD=${UPSTREAM_CB_FAILURE_THRESHOLD:-5}
+      - UPSTREAM_CB_FAILURE_WINDOW_SEC=${UPSTREAM_CB_FAILURE_WINDOW_SEC:-30.0}
+      - UPSTREAM_CB_COOLDOWN_SEC=${UPSTREAM_CB_COOLDOWN_SEC:-15.0}
+      - TRACESTATE_MAX_BYTES=${TRACESTATE_MAX_BYTES:-512}
+    dns_opt:
+      - timeout:1
+      - attempts:1
+    networks:
+      - public
+      - internal
+
+  redis:
+    image: redis:8.8.0-alpine@sha256:9d317178eceac8454a2284a9e6df2466b93c745529947f0cd42a0fa9609d7005
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+    environment:
+      - REDISCLI_AUTH=${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    networks:
+      - internal
+
+  mongodb:
+    # NOTE: MongoDB 6.0 reached EOL on 2025-07-31; keep 6.0.28 for existing mongo_data volumes
+    # and follow the documented 6.0 -> 7.0 -> 8.0 FCV upgrade path in README.md.
+    image: mongo:6.0.28@sha256:8b6d8f5bbedb25cb73517b65cf99f13aeb75ad5b157a56c479287a840bbad3ac
+    restart: unless-stopped
+    expose:
+      - "27017"
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=${MONGO_INITDB_ROOT_USERNAME:?MONGO_INITDB_ROOT_USERNAME must be set}
+      - MONGO_INITDB_ROOT_PASSWORD=${MONGO_INITDB_ROOT_PASSWORD:?MONGO_INITDB_ROOT_PASSWORD must be set}
+      - MONGO_APP_USER=${MONGO_APP_USER:?MONGO_APP_USER must be set}
+      - MONGO_APP_PASSWORD=${MONGO_APP_PASSWORD:?MONGO_APP_PASSWORD must be set}
+    volumes:
+      - mongo_data:/data/db
+      - mongo_config:/data/configdb
+      - ./mongo-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "--eval",
+          "db.getSiblingDB('admin').auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD); quit(db.adminCommand('ping').ok ? 0 : 1);",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - internal
+
+  user-service:
+    image: ${IMAGE_REGISTRY:-local}/custom-api-gateway-user-service:${IMAGE_TAG:-1.0.0}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        SERVICE: services/user-service
+        EXTRA_NAME: user-service
+        PORT: "5051"
+        OCI_REVISION: ${GIT_SHA:-dev}
+        OCI_VERSION: ${IMAGE_TAG:-1.0.0}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    expose:
+      - "5051"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; p = os.environ.get('PORT', '5051'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health/ready', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    environment:
+      - APP_ENV=${APP_ENV:-prod}
+      - PORT=5051
+      - UVICORN_WORKERS=${UVICORN_WORKERS:-1}
+      - UVICORN_GRACEFUL_SHUTDOWN=${UVICORN_GRACEFUL_SHUTDOWN:-15}
+      - MONGO_URI=mongodb://${MONGO_APP_USER}:${MONGO_APP_PASSWORD}@mongodb:27017/user_db?authSource=admin
+      - INTERNAL_AUTH_SECRET=${INTERNAL_AUTH_SECRET:?INTERNAL_AUTH_SECRET must be set}
+      - INTERNAL_AUTH_SECRET_MIN_LENGTH=${INTERNAL_AUTH_SECRET_MIN_LENGTH:-32}
+      - DOCS_ENABLED=${DOCS_ENABLED:-false}
+      - LOG_MAX_FIELD_LEN=${LOG_MAX_FIELD_LEN:-256}
+    networks:
+      - internal
+
+  product-service:
+    image: ${IMAGE_REGISTRY:-local}/custom-api-gateway-product-service:${IMAGE_TAG:-1.0.0}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        SERVICE: services/product-service
+        EXTRA_NAME: product-service
+        PORT: "5052"
+        OCI_REVISION: ${GIT_SHA:-dev}
+        OCI_VERSION: ${IMAGE_TAG:-1.0.0}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    expose:
+      - "5052"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; p = os.environ.get('PORT', '5052'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health/ready', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    environment:
+      - APP_ENV=${APP_ENV:-prod}
+      - PORT=5052
+      - UVICORN_WORKERS=${UVICORN_WORKERS:-1}
+      - UVICORN_GRACEFUL_SHUTDOWN=${UVICORN_GRACEFUL_SHUTDOWN:-15}
+      - MONGO_URI=mongodb://${MONGO_APP_USER}:${MONGO_APP_PASSWORD}@mongodb:27017/product_db?authSource=admin
+      - INTERNAL_AUTH_SECRET=${INTERNAL_AUTH_SECRET:?INTERNAL_AUTH_SECRET must be set}
+      - INTERNAL_AUTH_SECRET_MIN_LENGTH=${INTERNAL_AUTH_SECRET_MIN_LENGTH:-32}
+      - DOCS_ENABLED=${DOCS_ENABLED:-false}
+      - LOG_MAX_FIELD_LEN=${LOG_MAX_FIELD_LEN:-256}
+    networks:
+      - internal
+
+  order-service:
+    image: ${IMAGE_REGISTRY:-local}/custom-api-gateway-order-service:${IMAGE_TAG:-1.0.0}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        SERVICE: services/order-service
+        EXTRA_NAME: order-service
+        PORT: "5053"
+        OCI_REVISION: ${GIT_SHA:-dev}
+        OCI_VERSION: ${IMAGE_TAG:-1.0.0}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    expose:
+      - "5053"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; p = os.environ.get('PORT', '5053'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health/ready', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    environment:
+      - APP_ENV=${APP_ENV:-prod}
+      - PORT=5053
+      - UVICORN_WORKERS=${UVICORN_WORKERS:-1}
+      - UVICORN_GRACEFUL_SHUTDOWN=${UVICORN_GRACEFUL_SHUTDOWN:-15}
+      - MONGO_URI=mongodb://${MONGO_APP_USER}:${MONGO_APP_PASSWORD}@mongodb:27017/order_db?authSource=admin
+      - INTERNAL_AUTH_SECRET=${INTERNAL_AUTH_SECRET:?INTERNAL_AUTH_SECRET must be set}
+      - INTERNAL_AUTH_SECRET_MIN_LENGTH=${INTERNAL_AUTH_SECRET_MIN_LENGTH:-32}
+      - DOCS_ENABLED=${DOCS_ENABLED:-false}
+      - LOG_MAX_FIELD_LEN=${LOG_MAX_FIELD_LEN:-256}
+    networks:
+      - internal
+
+  auth-service:
+    image: ${IMAGE_REGISTRY:-local}/custom-api-gateway-auth-service:${IMAGE_TAG:-1.0.0}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        SERVICE: services/auth-service
+        EXTRA_NAME: auth-service
+        PORT: "5054"
+        OCI_REVISION: ${GIT_SHA:-dev}
+        OCI_VERSION: ${IMAGE_TAG:-1.0.0}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    expose:
+      - "5054"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; p = os.environ.get('PORT', '5054'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health/ready', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    environment:
+      - APP_ENV=${APP_ENV:-prod}
+      - PORT=5054
+      - UVICORN_WORKERS=${UVICORN_WORKERS:-1}
+      - UVICORN_GRACEFUL_SHUTDOWN=${UVICORN_GRACEFUL_SHUTDOWN:-15}
+      - MONGO_URI=mongodb://${MONGO_APP_USER}:${MONGO_APP_PASSWORD}@mongodb:27017/auth_db?authSource=admin
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      - REDIS_SOCKET_TIMEOUT_SEC=${REDIS_SOCKET_TIMEOUT_SEC:-0.5}
+      - REDIS_CONNECT_TIMEOUT_SEC=${REDIS_CONNECT_TIMEOUT_SEC:-0.5}
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
+      - JWT_SECRET_MIN_LENGTH=${JWT_SECRET_MIN_LENGTH:-32}
+      - JWT_ISSUER=${JWT_ISSUER:-custom-api-gateway}
+      - JWT_AUDIENCE=${JWT_AUDIENCE:-api-gateway-clients}
+      - JWT_ACCESS_TOKEN_TTL_SECONDS=${JWT_ACCESS_TOKEN_TTL_SECONDS:-900}
+      - JWT_REFRESH_TOKEN_TTL_SECONDS=${JWT_REFRESH_TOKEN_TTL_SECONDS:-604800}
+      - JWT_CLOCK_LEEWAY_SECONDS=${JWT_CLOCK_LEEWAY_SECONDS:-5}
+      - PASSWORD_PEPPER=${PASSWORD_PEPPER:?PASSWORD_PEPPER must be set}
+      - PASSWORD_PEPPER_MIN_LENGTH=${PASSWORD_PEPPER_MIN_LENGTH:-16}
+      - INTERNAL_AUTH_SECRET=${INTERNAL_AUTH_SECRET:?INTERNAL_AUTH_SECRET must be set}
+      - INTERNAL_AUTH_SECRET_MIN_LENGTH=${INTERNAL_AUTH_SECRET_MIN_LENGTH:-32}
+      - BCRYPT_COST_FACTOR=${BCRYPT_COST_FACTOR:-12}
+      - BCRYPT_MAX_CONCURRENCY=${BCRYPT_MAX_CONCURRENCY:-4}
+      - BCRYPT_ACQUIRE_TIMEOUT_SEC=${BCRYPT_ACQUIRE_TIMEOUT_SEC:-2.0}
+      - PASSWORD_MIN_LENGTH=${PASSWORD_MIN_LENGTH:-12}
+      - PASSWORD_MAX_LENGTH=${PASSWORD_MAX_LENGTH:-128}
+      - LOGIN_LOCKOUT_THRESHOLD=${LOGIN_LOCKOUT_THRESHOLD:-5}
+      - LOGIN_FAILURE_WINDOW_SEC=${LOGIN_FAILURE_WINDOW_SEC:-300}
+      - LOGIN_LOCKOUT_BASE_SEC=${LOGIN_LOCKOUT_BASE_SEC:-30}
+      - LOGIN_LOCKOUT_MAX_SEC=${LOGIN_LOCKOUT_MAX_SEC:-900}
+      - LOGIN_USER_GLOBAL_THRESHOLD=${LOGIN_USER_GLOBAL_THRESHOLD:-20}
+      - LOGIN_USER_GLOBAL_LOCK_SEC=${LOGIN_USER_GLOBAL_LOCK_SEC:-30}
+      - BOOTSTRAP_ADMIN_USERNAME=${BOOTSTRAP_ADMIN_USERNAME:-}
+      - BOOTSTRAP_ADMIN_PASSWORD=${BOOTSTRAP_ADMIN_PASSWORD:-}
+      - DOCS_ENABLED=${DOCS_ENABLED:-false}
+      - LOG_MAX_FIELD_LEN=${LOG_MAX_FIELD_LEN:-256}
+    networks:
+      - internal
+
+volumes:
+  mongo_data:
+  mongo_config:
+  redis_data:
+
+networks:
+  public:
+  internal:
+    internal: true

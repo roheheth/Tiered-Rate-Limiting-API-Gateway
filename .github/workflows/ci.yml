@@ -1,0 +1,354 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint, Format & Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9  # v9.0.0
+        with:
+          enable-cache: true
+
+      - name: Verify lockfile matches pyproject.toml
+        run: uv lock --check
+
+      - name: Install dev tooling
+        run: uv sync --frozen --group dev
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy type check
+        run: uv run mypy shared gateway tests load
+
+      - name: Run pre-commit hooks
+        run: uv run pre-commit run --all-files
+
+  test:
+    name: Unit & Integration Tests (With Coverage)
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:8.8.0-alpine@sha256:9d317178eceac8454a2284a9e6df2466b93c745529947f0cd42a0fa9609d7005
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+      mongodb:
+        image: mongo:6.0.28@sha256:8b6d8f5bbedb25cb73517b65cf99f13aeb75ad5b157a56c479287a840bbad3ac
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\").ok'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9  # v9.0.0
+        with:
+          enable-cache: true
+
+      - name: Install test dependencies
+        run: uv sync --frozen --no-dev --group test
+
+      - name: Run isolated unit suite (seed 12345 + xdist parallel)
+        run: uv run pytest -n 4 --randomly-seed=12345 --cov --cov-report=xml:coverage-unit.xml --cov-fail-under=75 -v
+
+      - name: Run isolated unit suite (second random seed 67890)
+        run: uv run pytest --randomly-seed=67890 -v
+
+      - name: Check README generated endpoint and rate-limit tables match config
+        run: uv run python scripts/generate_docs.py --check
+
+      - name: Run integration suite against real Redis (DB 15) & MongoDB
+        run: |
+          TEST_REDIS_URL="redis://127.0.0.1:6379/15" \
+          TEST_MONGO_URI="mongodb://127.0.0.1:27017/admin" \
+          uv run pytest -m integration -v --cov --cov-append --cov-report=xml --cov-report=term-missing --cov-fail-under=75 | tee test-summary.log
+
+      - name: Publish test counts & coverage summary
+        if: always()
+        run: |
+          {
+            echo "### Test & Coverage Summary"
+            echo '```'
+            uv run coverage report --show-missing | tail -n 15
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: coverage-xml
+          path: coverage.xml
+
+  security:
+    name: Dependency Audit, Secret Scan & Container Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e  # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9  # v9.0.0
+        with:
+          enable-cache: true
+
+      - name: Install dev tools for audit
+        run: uv sync --frozen --group dev
+
+      - name: Audit locked dependencies with pip-audit
+        run: |
+          uv export --frozen --no-emit-project --all-extras --no-hashes -o /tmp/locked-reqs.txt
+          uv run pip-audit -r /tmp/locked-reqs.txt
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - name: Build gateway image locally for Trivy scan
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime
+          load: true
+          tags: local/custom-api-gateway-gateway:ci-scan
+          build-args: |
+            SERVICE=gateway
+            EXTRA_NAME=gateway
+            PORT=5050
+
+      - name: Scan built image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          image-ref: local/custom-api-gateway-gateway:ci-scan
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          trivyignores: .trivyignore
+
+  build:
+    name: Compose Config & BuildKit Matrix (${{ matrix.extra }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: gateway
+            extra: gateway
+            port: "5050"
+          - service: services/auth-service
+            extra: auth-service
+            port: "5054"
+          - service: services/user-service
+            extra: user-service
+            port: "5051"
+          - service: services/product-service
+            extra: product-service
+            port: "5052"
+          - service: services/order-service
+            extra: order-service
+            port: "5053"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Validate docker compose configurations
+        if: matrix.extra == 'gateway'
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.e2e.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.load.yml config --quiet
+          rm -f .env
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - name: Build ${{ matrix.extra }} runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime
+          push: false
+          cache-from: type=gha,scope=${{ matrix.extra }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.extra }}
+          tags: local/custom-api-gateway-${{ matrix.extra }}:${{ github.sha }}
+          build-args: |
+            SERVICE=${{ matrix.service }}
+            EXTRA_NAME=${{ matrix.extra }}
+            PORT=${{ matrix.port }}
+            OCI_REVISION=${{ github.sha }}
+
+  smoke:
+    name: Compose E2E Smoke Test
+    runs-on: ubuntu-latest
+    needs: [lint, test, build]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9  # v9.0.0
+        with:
+          enable-cache: true
+
+      - name: Install test dependencies
+        run: uv sync --frozen --no-dev --group test
+
+      - name: Generate ephemeral .env & boot Compose stack with E2E overlay
+        run: |
+          JWT_SECRET="$(openssl rand -base64 36)"
+          INTERNAL_AUTH_SECRET="$(openssl rand -base64 36)"
+          PASSWORD_PEPPER="$(openssl rand -base64 24)"
+          REDIS_PASSWORD="$(openssl rand -base64 24)"
+          MONGO_INITDB_ROOT_PASSWORD="$(openssl rand -base64 24)"
+          MONGO_APP_PASSWORD="$(openssl rand -base64 24)"
+          export JWT_SECRET INTERNAL_AUTH_SECRET PASSWORD_PEPPER REDIS_PASSWORD MONGO_INITDB_ROOT_PASSWORD MONGO_APP_PASSWORD
+          for secret in "$JWT_SECRET" "$INTERNAL_AUTH_SECRET" "$PASSWORD_PEPPER" "$REDIS_PASSWORD" "$MONGO_INITDB_ROOT_PASSWORD" "$MONGO_APP_PASSWORD"; do
+            echo "::add-mask::${secret}"
+          done
+          cp .env.example .env
+          uv run python - <<'PY'
+          import os, pathlib
+          p = pathlib.Path(".env")
+          text = p.read_text()
+          repl = {
+              "JWT_SECRET": os.environ["JWT_SECRET"],
+              "INTERNAL_AUTH_SECRET": os.environ["INTERNAL_AUTH_SECRET"],
+              "PASSWORD_PEPPER": os.environ["PASSWORD_PEPPER"],
+              "REDIS_PASSWORD": os.environ["REDIS_PASSWORD"],
+              "MONGO_INITDB_ROOT_PASSWORD": os.environ["MONGO_INITDB_ROOT_PASSWORD"],
+              "MONGO_APP_PASSWORD": os.environ["MONGO_APP_PASSWORD"],
+          }
+          lines = []
+          for line in text.splitlines():
+              k = line.split("=", 1)[0]
+              if k in repl:
+                  lines.append(f"{k}={repl[k]}")
+              else:
+                  lines.append(line)
+          p.write_text("\n".join(lines) + "\n")
+          PY
+          docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d --build --wait
+
+      - name: Run focused Compose E2E suite
+        run: E2E_TRUSTED_PROXY=true uv run pytest -m e2e -v
+
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Tear down Compose stack and remove ephemeral .env
+        if: always()
+        run: |
+          docker compose down -v
+          rm -f .env
+
+  load-smoke:
+    name: Headless Locust Load Smoke (Opt-in / Scheduled)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    needs: [lint, test, build]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9  # v9.0.0
+        with:
+          enable-cache: true
+
+      - name: Install load dependencies
+        run: uv sync --frozen --no-dev --group load
+
+      - name: Boot Compose stack with load overlay
+        run: |
+          JWT_SECRET="$(openssl rand -base64 36)"
+          INTERNAL_AUTH_SECRET="$(openssl rand -base64 36)"
+          PASSWORD_PEPPER="$(openssl rand -base64 24)"
+          REDIS_PASSWORD="$(openssl rand -base64 24)"
+          MONGO_INITDB_ROOT_PASSWORD="$(openssl rand -base64 24)"
+          MONGO_APP_PASSWORD="$(openssl rand -base64 24)"
+          export JWT_SECRET INTERNAL_AUTH_SECRET PASSWORD_PEPPER REDIS_PASSWORD MONGO_INITDB_ROOT_PASSWORD MONGO_APP_PASSWORD
+          for secret in "$JWT_SECRET" "$INTERNAL_AUTH_SECRET" "$PASSWORD_PEPPER" "$REDIS_PASSWORD" "$MONGO_INITDB_ROOT_PASSWORD" "$MONGO_APP_PASSWORD"; do
+            echo "::add-mask::${secret}"
+          done
+          cp .env.example .env
+          python3 - <<'PY'
+          import os, pathlib
+          p = pathlib.Path(".env")
+          text = p.read_text()
+          repl = {
+              "JWT_SECRET": os.environ["JWT_SECRET"],
+              "INTERNAL_AUTH_SECRET": os.environ["INTERNAL_AUTH_SECRET"],
+              "PASSWORD_PEPPER": os.environ["PASSWORD_PEPPER"],
+              "REDIS_PASSWORD": os.environ["REDIS_PASSWORD"],
+              "MONGO_INITDB_ROOT_PASSWORD": os.environ["MONGO_INITDB_ROOT_PASSWORD"],
+              "MONGO_APP_PASSWORD": os.environ["MONGO_APP_PASSWORD"],
+          }
+          lines = [
+              f"{line.split('=', 1)[0]}={repl[line.split('=', 1)[0]]}" if line.split("=", 1)[0] in repl else line
+              for line in text.splitlines()
+          ]
+          p.write_text("\n".join(lines) + "\n")
+          PY
+          docker compose -f docker-compose.yml -f docker-compose.load.yml up -d --build --wait
+
+      - name: Run Locust steady-state SLA smoke
+        run: |
+          mkdir -p logs
+          LOCUST_SCENARIO=steady_state \
+          uv run --group load locust -f load/locustfile.py \
+            --host http://127.0.0.1:5050 \
+            --headless -u 10 -r 5 -t 20s \
+            --csv logs/locust-smoke --html logs/locust-smoke.html
+
+      - name: Upload Locust reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: locust-smoke-reports
+          path: logs/locust-smoke*
+
+      - name: Tear down Compose stack
+        if: always()
+        run: |
+          docker compose down -v
+          rm -f .env

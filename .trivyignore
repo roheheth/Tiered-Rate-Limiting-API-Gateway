@@ -1,0 +1,3 @@
+# Documented Trivy vulnerability exceptions (none currently suppressed).
+# Add CVE IDs only with justification and review date, e.g.:
+# CVE-YYYY-NNNNN  # Upstream fix pending; mitigated by non-root / read-only rootfs

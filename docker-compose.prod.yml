@@ -1,0 +1,100 @@
+# Production deployment overlay: enforces immutable pre-built image refs, resource caps,
+# log rotation, read-only root filesystems, and dropped capabilities.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build
+x-logging-default: &logging-default
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  gateway:
+    build: !reset null
+    pull_policy: if_not_present
+    read_only: true
+    cap_drop: !override
+      - ALL
+    security_opt: !override
+      - no-new-privileges:true
+    logging: *logging-default
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  user-service:
+    build: !reset null
+    pull_policy: if_not_present
+    read_only: true
+    cap_drop: !override
+      - ALL
+    security_opt: !override
+      - no-new-privileges:true
+    logging: *logging-default
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  product-service:
+    build: !reset null
+    pull_policy: if_not_present
+    read_only: true
+    cap_drop: !override
+      - ALL
+    security_opt: !override
+      - no-new-privileges:true
+    logging: *logging-default
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  order-service:
+    build: !reset null
+    pull_policy: if_not_present
+    read_only: true
+    cap_drop: !override
+      - ALL
+    security_opt: !override
+      - no-new-privileges:true
+    logging: *logging-default
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  auth-service:
+    build: !reset null
+    pull_policy: if_not_present
+    read_only: true
+    cap_drop: !override
+      - ALL
+    security_opt: !override
+      - no-new-privileges:true
+    logging: *logging-default
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  redis:
+    logging: *logging-default
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  mongodb:
+    logging: *logging-default
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1024M

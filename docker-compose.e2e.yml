@@ -1,0 +1,21 @@
+# Explicit E2E / test overlay exposing Redis & Mongo on loopback only and trusting local proxy IPs.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d
+services:
+  gateway:
+    environment:
+      - TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16,127.0.0.1/8
+      - FORWARDED_ALLOW_IPS=172.16.0.0/12,192.168.0.0/16,127.0.0.1
+
+  redis:
+    ports:
+      - "127.0.0.1:6380:6379"
+    networks:
+      - internal
+      - public
+
+  mongodb:
+    ports:
+      - "127.0.0.1:27018:27017"
+    networks:
+      - internal
+      - public

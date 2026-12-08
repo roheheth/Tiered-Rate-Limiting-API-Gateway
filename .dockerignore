@@ -1,0 +1,51 @@
+# Version control & CI
+.git
+.github
+.gitignore
+.gitattributes
+.pre-commit-config.yaml
+.editorconfig
+
+# Python caches & virtual environments
+__pycache__
+**/__pycache__
+*.py[cod]
+*$py.class
+.venv
+venv
+env
+
+# Secrets & local env overrides
+.env
+.env.*
+.env.example
+
+# Compose & developer tooling
+docker-compose*.yml
+Makefile
+LICENSE
+README.md
+docs
+*.md
+
+# Tests, load testing, lint/type caches, logs & backups
+tests
+locustfile.py
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+coverage.xml
+htmlcov
+logs
+**/logs
+*.log
+*.log.*
+**/*.log*
+backups
+
+# IDE & OS
+.idea
+.vscode
+.DS_Store
+Thumbs.db
