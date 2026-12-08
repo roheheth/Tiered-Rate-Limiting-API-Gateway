@@ -1,0 +1,91 @@
+# Explicit development overlay. NEVER use in production or with production secrets.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+services:
+  gateway:
+    build:
+      target: dev
+    read_only: false
+    environment:
+      - APP_ENV=dev
+      - UVICORN_RELOAD=true
+    volumes:
+      - ./gateway:/app
+      - ./shared:/app/shared:ro
+
+  redis:
+    ports:
+      - "127.0.0.1:6380:6379"
+    networks:
+      - internal
+      - public
+
+  mongodb:
+    ports:
+      - "127.0.0.1:27018:27017"
+    networks:
+      - internal
+      - public
+
+  user-service:
+    build:
+      target: dev
+    read_only: false
+    environment:
+      - APP_ENV=dev
+      - UVICORN_RELOAD=true
+    volumes:
+      - ./services/user-service:/app
+      - ./shared:/app/shared:ro
+    ports:
+      - "127.0.0.1:5051:5051"
+    networks:
+      - internal
+      - public
+
+  product-service:
+    build:
+      target: dev
+    read_only: false
+    environment:
+      - APP_ENV=dev
+      - UVICORN_RELOAD=true
+    volumes:
+      - ./services/product-service:/app
+      - ./shared:/app/shared:ro
+    ports:
+      - "127.0.0.1:5052:5052"
+    networks:
+      - internal
+      - public
+
+  order-service:
+    build:
+      target: dev
+    read_only: false
+    environment:
+      - APP_ENV=dev
+      - UVICORN_RELOAD=true
+    volumes:
+      - ./services/order-service:/app
+      - ./shared:/app/shared:ro
+    ports:
+      - "127.0.0.1:5053:5053"
+    networks:
+      - internal
+      - public
+
+  auth-service:
+    build:
+      target: dev
+    read_only: false
+    environment:
+      - APP_ENV=dev
+      - UVICORN_RELOAD=true
+    volumes:
+      - ./services/auth-service:/app
+      - ./shared:/app/shared:ro
+    ports:
+      - "127.0.0.1:5054:5054"
+    networks:
+      - internal
+      - public

@@ -1,212 +1,232 @@
 import os
-import time
-import datetime
 from contextlib import asynccontextmanager
-import jwt
+from typing import Any
+
 import httpx
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer
-from fastapi.openapi.utils import get_openapi
-from dotenv import load_dotenv
 
-# Load env variables
-load_dotenv()
-
-from logger import logger
-from config.redis_config import redis_client, check_redis_connection
-from middleware.auth import auth_middleware, JWT_SECRET
-from middleware.rate_limiter import rate_limiter
-from routes.routes_config import ROUTES_CONFIG
-
-# Lifespan manager for FastAPI (startup and shutdown)
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Startup: connection verification & client init
-    await check_redis_connection()
-    app.state.http_client = httpx.AsyncClient()
-    yield
-    # Shutdown: clean connections
-    await redis_client.close()
-    await app.state.http_client.aclose()
-
-security_scheme = HTTPBearer(auto_error=False)
-
-app = FastAPI(
-    title="API Gateway",
-    description="Microservices API Gateway with JWT Auth and Rate Limiting",
-    version="1.0.0",
-    lifespan=lifespan
-)
-
-# Custom OpenAPI schema to inject Bearer token security globally
-def custom_openapi():
-    if app.openapi_schema:
-        return app.openapi_schema
-    schema = get_openapi(
-        title=app.title,
-        version=app.version,
-        description=app.description,
-        routes=app.routes,
-    )
-    # Inject the Bearer security scheme
-    schema.setdefault("components", {})["securitySchemes"] = {
-        "BearerAuth": {
-            "type": "http",
-            "scheme": "bearer",
-            "bearerFormat": "JWT"
-        }
-    }
-    # Apply security globally to all routes
-    for path in schema.get("paths", {}).values():
-        for method in path.values():
-            method["security"] = [{"BearerAuth": []}]
-    app.openapi_schema = schema
-    return schema
-
-app.openapi = custom_openapi
-
-
-# ======================================
-# GLOBAL MIDDLEWARES (CORS)
-# ======================================
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# ======================================
-# REQUEST LOGGER, LATENCY & SECURITY MIDDLEWARE
-# ======================================
-@app.middleware("http")
-async def process_requests(request: Request, call_next):
-    # Original URL containing path and query string
-    original_url = request.url.path
-    if request.url.query:
-        original_url += f"?{request.url.query}"
-
-    # Log incoming request
-    logger.info(f"{request.method} {original_url}")
-    
-    start_time = time.time()
-    
+# Load .env only in local/dev mode without overriding real env vars or hiding missing prod secrets
+if os.getenv("APP_ENV", "prod").strip().lower() == "dev" or not os.path.exists("/.dockerenv"):
     try:
-        response = await call_next(request)
-    except Exception as e:
-        logger.error(f"Request error: {str(e)}")
-        response = JSONResponse(
-            status_code=500,
-            content={"message": "Internal server error"}
-        )
+        from dotenv import load_dotenv
 
-    duration_ms = int((time.time() - start_time) * 1000)
+        load_dotenv(override=False)
+    except ImportError:
+        pass
 
-    # Log request stats
-    logger.info(
-        f"{request.method} {original_url} | Status: {response.status_code} | {duration_ms}ms"
+from config.redis_config import redis_client
+from config.settings import GatewayDeps, GatewaySettings
+from logger import logger
+from middleware.asgi import (
+    AuthenticationMiddleware,
+    AuthorizationMiddleware,
+    IPRateLimiterMiddleware,
+    PathValidationMiddleware,
+    ProxyDispatchMiddleware,
+    RequestContextAndErrorBoundaryMiddleware,
+    SecurityHeadersMiddleware,
+    UserRateLimiterMiddleware,
+)
+from middleware.rate_limiter import LUA_TOKEN_BUCKET, circuit_breaker, rate_limit_script
+from proxy.resilience import UpstreamRegistry, upstream_registry
+from routes.openapi_spec import build_openapi_schema
+from routes.routes_config import ROUTES_CONFIG, UPSTREAM_CONFIGS
+
+from shared.log_utils import sanitize_for_log
+
+security_scheme = HTTPBearer(auto_error=False, scheme_name="bearerAuth")
+
+
+def create_app(
+    settings: GatewaySettings | None = None,
+    *,
+    redis_client_override: Any = None,
+    circuit_breaker_override: Any = None,
+    routes_config: dict[str, Any] | None = None,
+    upstream_configs: dict[str, Any] | None = None,
+    upstream_registry_override: UpstreamRegistry | None = None,
+    http_client_override: httpx.AsyncClient | None = None,
+    http_transport_override: Any = None,
+) -> FastAPI:
+    """Create a configured API Gateway FastAPI instance (isolated when overrides are provided)."""
+    cfg = settings or GatewaySettings.from_env()
+    active_redis = redis_client if redis_client_override is None else redis_client_override
+    active_script = (
+        rate_limit_script
+        if redis_client_override is None
+        else redis_client_override.register_script(LUA_TOKEN_BUCKET)
+    )
+    active_breaker = (
+        circuit_breaker if circuit_breaker_override is None else circuit_breaker_override
+    )
+    active_registry = (
+        upstream_registry if upstream_registry_override is None else upstream_registry_override
+    )
+    active_routes = ROUTES_CONFIG if routes_config is None else routes_config
+    active_upstreams = UPSTREAM_CONFIGS if upstream_configs is None else upstream_configs
+
+    deps = GatewayDeps(
+        settings=cfg,
+        redis_client=active_redis,
+        rate_limit_script=active_script,
+        circuit_breaker=active_breaker,
+        upstream_registry=active_registry,
+        routes_config=active_routes,
+        upstream_configs=active_upstreams,
+        manage_redis_lifecycle=(redis_client_override is None),
     )
 
-    # Slow Request Detection
-    if duration_ms > 1000:
-        logger.error(
-            f"SLOW REQUEST: {request.method} {original_url} took {duration_ms}ms"
-        )
+    @asynccontextmanager
+    async def lifespan(app_inst: FastAPI):
+        try:
+            await deps.redis_client.ping()
+            logger.info("Connected to Redis successfully.")
+        except Exception as exc:
+            logger.error(f"Redis Connection Error: {sanitize_for_log(exc)}")
 
-    # Helmet-like Security Headers
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["X-XSS-Protection"] = "1; mode=block"
-    response.headers["Strict-Transport-Security"] = "max-age=15552000; includeSubDomains"
-    
-    return response
-
-# ======================================
-# HEALTH CHECK ROUTE
-# ======================================
-@app.get("/")
-def health_check():
-    return {"message": "Custom API Gateway Running"}
-# ======================================
-# DYNAMIC ROUTE LOADER
-# ======================================
-def make_proxy_route(service):
-    async def handler(request: Request):
-        # Protected Routes
-        if service["protected"]:
-            # Run JWT Auth Middleware
-            auth_res = await auth_middleware(request)
-            if auth_res is not None:
-                return auth_res
-
-            # Run Rate Limiter Middleware
-            rate_res = await rate_limiter(request)
-            if rate_res is not None:
-                return rate_res
-
-        # Resolve Target URL and path stripping
-        path = request.url.path
-        prefix = service["route"]
-        if path.startswith(prefix):
-            suffix = path[len(prefix):]
+        owns_http_client = http_client_override is None
+        if http_client_override is not None:
+            app_inst.state.http_client = http_client_override
         else:
-            suffix = path
-
-        # Ensure correct formatting of relative path suffix
-        if not suffix:
-            suffix = "/"
-        elif not suffix.startswith("/"):
-            suffix = "/" + suffix
-
-        target_url = service["target"].rstrip("/") + suffix
-        if request.url.query:
-            target_url += f"?{request.url.query}"
-
-        # Proxy request properties
-        body = await request.body()
-        headers = dict(request.headers)
-        # Remove host header to allow target service to resolve host independently (changeOrigin)
-        headers.pop("host", None)
+            client_kwargs: dict[str, Any] = {
+                "limits": httpx.Limits(
+                    max_connections=cfg.httpx_max_connections,
+                    max_keepalive_connections=cfg.httpx_max_keepalive_connections,
+                    keepalive_expiry=cfg.httpx_keepalive_expiry_sec,
+                ),
+                "follow_redirects": False,
+            }
+            if http_transport_override is not None:
+                client_kwargs["transport"] = http_transport_override
+            app_inst.state.http_client = httpx.AsyncClient(**client_kwargs)
 
         try:
-            client = request.app.state.http_client
-            logger.info(f"Forwarding {request.method} {request.url.path} -> {service['target']}")
-            
-            resp = await client.request(
-                method=request.method,
-                url=target_url,
-                headers=headers,
-                content=body,
-                timeout=30.0
-            )
+            yield
+        finally:
+            if deps.manage_redis_lifecycle:
+                await deps.redis_client.aclose()
+            if owns_http_client:
+                await app_inst.state.http_client.aclose()
 
-            # Exclude backend response headers that should not be forwarded directly
-            exclude_headers = ["content-length", "transfer-encoding", "connection", "keep-alive"]
-            response_headers = {
-                k: v for k, v in resp.headers.items()
-                if k.lower() not in exclude_headers
+    app_inst = FastAPI(
+        title="Tiered Rate-Limiting API Gateway",
+        description=(
+            "Pure-ASGI FastAPI gateway forwarding requests to microservices with HS256 JWT validation, "
+            "Redis Lua token-bucket rate limiting, and per-upstream circuit breakers. See README.md."
+        ),
+        version="1.0.0",
+        redirect_slashes=False,
+        docs_url="/docs" if cfg.docs_enabled else None,
+        redoc_url="/redoc" if cfg.docs_enabled else None,
+        openapi_url="/openapi.json" if cfg.docs_enabled else None,
+        lifespan=lifespan,
+    )
+    app_inst.state.gateway_deps = deps
+
+    def custom_openapi():
+        if app_inst.openapi_schema:
+            return app_inst.openapi_schema
+        schema = build_openapi_schema(app_inst, active_routes)
+        app_inst.openapi_schema = schema
+        return schema
+
+    app_inst.openapi = custom_openapi  # type: ignore[method-assign]
+
+    @app_inst.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        req_id = getattr(request.state, "request_id", None)
+        sanitized = [{k: v for k, v in err.items() if k != "input"} for err in exc.errors()]
+        return JSONResponse(
+            status_code=422,
+            content={"detail": jsonable_encoder(sanitized), "request_id": req_id},
+        )
+
+    # Pure ASGI Middleware Pipeline (added inner -> outer; runtime order is 1 -> 9):
+    # 1. RequestContextAndErrorBoundaryMiddleware (Request ID, Trace Context, JSON Logging, 500 Boundary)
+    # 2. CORSMiddleware
+    # 3. SecurityHeadersMiddleware
+    # 4. PathValidationMiddleware
+    # 5. IPRateLimiterMiddleware
+    # 6. AuthenticationMiddleware
+    # 7. AuthorizationMiddleware
+    # 8. UserRateLimiterMiddleware
+    # 9. ProxyDispatchMiddleware (built-ins -> FastAPI; proxy routes -> streaming forwarder)
+    app_inst.add_middleware(ProxyDispatchMiddleware)
+    app_inst.add_middleware(UserRateLimiterMiddleware)
+    app_inst.add_middleware(AuthorizationMiddleware)
+    app_inst.add_middleware(AuthenticationMiddleware)
+    app_inst.add_middleware(IPRateLimiterMiddleware)
+    app_inst.add_middleware(PathValidationMiddleware)
+    app_inst.add_middleware(SecurityHeadersMiddleware)
+    app_inst.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_allowed_origins,
+        allow_credentials=cfg.cors_allow_credentials,
+        allow_methods=cfg.cors_allowed_methods,
+        allow_headers=cfg.cors_allowed_headers,
+        max_age=cfg.cors_max_age,
+    )
+    app_inst.add_middleware(RequestContextAndErrorBoundaryMiddleware)
+
+    @app_inst.get("/")
+    @app_inst.get("/health")
+    async def health_check():
+        return JSONResponse(
+            content={
+                "message": "Custom API Gateway Running",
+                "rate_limiter": deps.circuit_breaker.status(),
+                "upstreams": deps.upstream_registry.all_metrics(),
             }
+        )
 
-            return Response(
-                content=resp.content,
-                status_code=resp.status_code,
-                headers=response_headers
-            )
-        except Exception as e:
-            logger.error(f"Error proxying request to {service['target']}: {str(e)}")
+    @app_inst.get("/health/live")
+    async def health_live():
+        return JSONResponse(content={"status": "ok", "service": "gateway"})
+
+    @app_inst.get("/health/ready")
+    async def health_ready():
+        if not hasattr(app_inst.state, "http_client") or app_inst.state.http_client is None:
             return JSONResponse(
-                status_code=502,
-                content={"message": f"Bad Gateway: {str(e)}"}
+                status_code=503,
+                content={"status": "not_ready", "service": "gateway", "redis": "unknown"},
             )
-            
-    return handler
+        try:
+            await deps.redis_client.ping()
+            redis_ok = True
+        except Exception:
+            redis_ok = False
+        if not redis_ok:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "service": "gateway", "redis": "unavailable"},
+            )
+        return JSONResponse(content={"status": "ready", "service": "gateway", "redis": "ok"})
 
-# Register Routes Dynamically
-for service in ROUTES_CONFIG:
-    handler = make_proxy_route(service)
-    methods = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"]
-    app.api_route(service["route"], methods=methods)(handler)
-    app.api_route(service["route"] + "/{path:path}", methods=methods)(handler)
+    # Keep OpenAPI route metadata when DOCS_ENABLED=true (requests are dispatched by ProxyDispatchMiddleware)
+    async def _openapi_proxy_stub():
+        return JSONResponse(status_code=501, content={"detail": "Dispatched by proxy middleware"})
+
+    for route_prefix, route_cfg in active_routes.items():
+        slug = route_prefix.strip("/").replace("/", "_") or "root"
+        for method in route_cfg["methods"]:
+            app_inst.api_route(
+                route_prefix,
+                methods=[method],
+                operation_id=f"proxy_{slug}_{method.lower()}",
+            )(_openapi_proxy_stub)
+            if not route_cfg.get("exact"):
+                app_inst.api_route(
+                    route_prefix + "/{path:path}",
+                    methods=[method],
+                    operation_id=f"proxy_{slug}_sub_{method.lower()}",
+                )(_openapi_proxy_stub)
+
+    return app_inst
+
+
+app = create_app()
