@@ -7,7 +7,7 @@ license = "MIT"
 requires-python = "==3.11.*"
 dependencies = [
     "fastapi>=0.165.2,<0.166",
-    "uvicorn>=0.55.0,<0.56",
+    "uvicorn>=0.55.0,<0.57",
 ]
 
 [project.optional-dependencies]
